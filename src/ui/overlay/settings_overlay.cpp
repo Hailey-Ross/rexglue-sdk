@@ -13,6 +13,7 @@
 #include <rex/cvar.h>
 #include <rex/ui/keybinds.h>
 #include <imgui.h>
+#include <SDL3/SDL_audio.h>
 
 #include <algorithm>
 #include <map>
@@ -332,6 +333,34 @@ void SettingsDialog::OnDraw(ImGuiIO& /*io*/) {
     // Use description as display label if available, otherwise CVAR name
     const char* display_label =
         (!entry.description.empty()) ? entry.description.c_str() : entry.name.c_str();
+
+    if (entry.name == "audio_output_device") {
+      ImGui::TextUnformatted("Output device");
+      ImGui::SetNextItemWidth(-1.0f);
+      if (ImGui::BeginCombo("##output", current_val.empty() ? "System default" : current_val.c_str())) {
+        if (ImGui::Selectable("System default", current_val.empty())) {
+          rex::cvar::SetFlagByName(entry.name, "");
+        }
+        int count = 0;
+        auto* devices = SDL_GetAudioPlaybackDevices(&count);
+        for (int i = 0; devices && i < count; ++i) {
+          const char* name = SDL_GetAudioDeviceName(devices[i]);
+          if (!name) continue;
+          ImGui::PushID(i);
+          if (ImGui::Selectable(name, current_val == name)) {
+            rex::cvar::SetFlagByName(entry.name, name);
+          }
+          ImGui::PopID();
+        }
+        SDL_free(devices);
+        ImGui::EndCombo();
+      }
+      ImGui::TextWrapped("Choose a speaker or headset to keep audio there when a controller connects.");
+      ImGui::TextDisabled("Save below, then restart the game to apply.");
+      if (read_only) ImGui::EndDisabled();
+      ImGui::PopID();
+      continue;
+    }
 
     if (is_keybind_category(entry.category)) {
       // Grey out controller keybinds when MnK mode is disabled

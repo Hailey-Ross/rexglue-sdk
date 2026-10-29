@@ -26,6 +26,9 @@
 #include <SDL3/SDL.h>
 
 REXCVAR_DEFINE_BOOL(audio_mute, false, "Audio", "Mute audio output");
+REXCVAR_DEFINE_STRING(audio_output_device, "", "Audio",
+                      "Output device (save and restart to apply)")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
 REXCVAR_DEFINE_BOOL(audio_realtime_credit_pacing, true, "Audio",
                     "Limit the rate at which consumed audio frames release guest submission "
@@ -87,13 +90,34 @@ bool SDLAudioDriver::Initialize() {
   }
   sdl_initialized_ = true;
 
+  // Open a physical endpoint when the user chooses one, so a newly connected
+  // controller cannot redirect this stream by becoming the Windows default.
+  // Device instance IDs are temporary; resolve the saved display name each run.
+  SDL_AudioDeviceID output_device = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
+  const auto selected_name = REXCVAR_GET(audio_output_device);
+  if (!selected_name.empty()) {
+    int device_count = 0;
+    auto* devices = SDL_GetAudioPlaybackDevices(&device_count);
+    for (int i = 0; devices && i < device_count; ++i) {
+      const char* name = SDL_GetAudioDeviceName(devices[i]);
+      if (name && selected_name == name) {
+        output_device = devices[i];
+        break;
+      }
+    }
+    SDL_free(devices);
+    if (output_device == SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK) {
+      REXAPU_WARN("Selected audio output '{}' is unavailable; using system default", selected_name);
+    }
+  }
+
   SDL_AudioSpec desired_spec = {};
   SDL_AudioSpec obtained_spec = {};
   desired_spec.freq = frame_frequency_;
   desired_spec.format = SDL_AUDIO_F32LE;
   desired_spec.channels = frame_channels_;
   sdl_device_channels_ = frame_channels_;
-  sdl_stream_ = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &desired_spec,
+  sdl_stream_ = SDL_OpenAudioDeviceStream(output_device, &desired_spec,
                                           SDLCallback, this);
   if (!sdl_stream_) {
     REXAPU_ERROR("SDL_OpenAudioDeviceStream() failed: {}", SDL_GetError());
@@ -116,7 +140,7 @@ bool SDLAudioDriver::Initialize() {
     sdl_stream_ = nullptr;
     desired_spec.channels = 2;
     sdl_device_channels_ = 2;
-    sdl_stream_ = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &desired_spec,
+    sdl_stream_ = SDL_OpenAudioDeviceStream(output_device, &desired_spec,
                                             SDLCallback, this);
     if (!sdl_stream_) {
       REXAPU_ERROR("SDL_OpenAudioDeviceStream() stereo fallback failed: {}", SDL_GetError());
@@ -129,6 +153,9 @@ bool SDLAudioDriver::Initialize() {
     }
   }
 
+  REXAPU_INFO("audio output routing: {}",
+              output_device == SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK ? "follows system default"
+                                                                 : "fixed to selected device");
   if (!SDL_ResumeAudioDevice(sdl_device)) {
     REXAPU_ERROR("SDL_ResumeAudioDevice() failed: {}", SDL_GetError());
     return false;
