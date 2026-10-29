@@ -1933,26 +1933,19 @@ BlockDiscoveryResult discoverBlocks(
                 continue;  // sentinel from null-padding detection
 
               // A jump table target may tail-dispatch to another known
-              // function; don't import that function's blocks into this one
-              // (mirrors isInternalTarget's treatment of regular branches,
-              // and now also applies to auto-detected table targets, not
-              // just manual ones).
-              if (t != entryPoint && knownFunctions.contains(t)) {
-                if (jtIsManual) {
-                  // A manually configured table is authoritative, so a drop
-                  // here likely means the target was mis-registered as a
-                  // function entry elsewhere. Warn so it's diagnosable
-                  // instead of silently discarding a user-provided target.
-                  REXCODEGEN_WARN(
-                      "discoverBlocks: manual jump table at bctr 0x{:08X} has target 0x{:08X} "
-                      "that is registered as a known function entry; dropping it",
-                      addr, t);
-                } else {
-                  REXCODEGEN_TRACE(
-                      "discoverBlocks: auto-detected jump table at bctr 0x{:08X} has target "
-                      "0x{:08X} that is a known function entry; dropping it",
-                      addr, t);
-                }
+              // function; don't import that function's blocks into this one.
+              // Skate 3: manual tables only. Auto-detected targets keep this
+              // fork's behaviour (blocks imported, configured chunks stay local),
+              // so existing generated code does not change.
+              if (jtIsManual && t != entryPoint && knownFunctions.contains(t)) {
+                // A manually configured table is authoritative, so a drop
+                // here likely means the target was mis-registered as a
+                // function entry elsewhere. Warn so it's diagnosable
+                // instead of silently discarding a user-provided target.
+                REXCODEGEN_WARN(
+                    "discoverBlocks: manual jump table at bctr 0x{:08X} has target 0x{:08X} "
+                    "that is registered as a known function entry; dropping it",
+                    addr, t);
                 continue;
               }
 
