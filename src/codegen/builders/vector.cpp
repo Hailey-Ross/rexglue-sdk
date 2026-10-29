@@ -1498,12 +1498,15 @@ bool build_vpkd3d128(BuilderContext& ctx) {
       // Preserve untouched lanes; paired float16_4 packs fill lower/upper halves separately.
       // Guest element order is reversed in Rex's host storage, but each packed half keeps
       // element 0 in the high halfword and element 1 in the low halfword.
+      // Convert every lane into the temp before touching VD, so VD == VB is safe
+      // (skate2-recompile-pc float16-pack).
       for (size_t i = 0; i < 4; i++) {
-        size_t srcIdx = 3 - i;
-        size_t dstIdx = (3 - i) + (2 * shift);
-
         ctx.println("\t{}.u16[{}] = rex::float_to_xenos_half({}.f32[{}], false, true);",
-                    ctx.v(ctx.insn.operands[0]), dstIdx, ctx.v(ctx.insn.operands[1]), srcIdx);
+                    ctx.v_temp(), 3 - i, ctx.v(ctx.insn.operands[1]), 3 - i);
+      }
+      for (size_t i = 0; i < 4; i++) {
+        ctx.println("\t{}.u16[{}] = {}.u16[{}];", ctx.v(ctx.insn.operands[0]), (3 - i) + (2 * shift),
+                    ctx.v_temp(), 3 - i);
       }
       break;
     }
