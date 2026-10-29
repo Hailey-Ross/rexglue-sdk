@@ -113,6 +113,8 @@ target_link_libraries(rexui PUBLIC
     renderdoc
     imgui::imgui
 )
+# The settings overlay lists SDL audio output devices.
+target_link_libraries(rexui PRIVATE SDL3::SDL3)
 
 if(REXGLUE_FIDELITYFX_SOURCE_DIR AND EXISTS "${REXGLUE_FIDELITYFX_SOURCE_DIR}/sdk/include")
     target_include_directories(rexui PRIVATE
