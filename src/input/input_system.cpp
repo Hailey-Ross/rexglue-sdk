@@ -142,6 +142,7 @@ void InputSystem::SetMenuChordCallback(std::function<void()> callback) {
 
 X_RESULT InputSystem::GetCapabilities(uint32_t user_index, uint32_t flags,
                                       X_INPUT_CAPABILITIES* out_caps) {
+  std::lock_guard<std::recursive_mutex> poll_guard(poll_mutex_);
   SCOPE_profile_cpu_f("hid");
 
   bool any_connected = false;
@@ -158,6 +159,7 @@ X_RESULT InputSystem::GetCapabilities(uint32_t user_index, uint32_t flags,
 }
 
 X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
+  std::lock_guard<std::recursive_mutex> poll_guard(poll_mutex_);
   SCOPE_profile_cpu_f("hid");
 
   bool any_connected = false;
@@ -223,6 +225,7 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
 }
 
 bool InputSystem::GetUiGamepadState(X_INPUT_GAMEPAD* out_gamepad) {
+  std::lock_guard<std::recursive_mutex> poll_guard(poll_mutex_);
   X_INPUT_GAMEPAD merged = {};
   bool any = false;
 
@@ -255,6 +258,7 @@ bool InputSystem::GetUiGamepadState(X_INPUT_GAMEPAD* out_gamepad) {
 }
 
 X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration) {
+  std::lock_guard<std::recursive_mutex> poll_guard(poll_mutex_);
   SCOPE_profile_cpu_f("hid");
 
   if (!vibration) {
@@ -288,6 +292,7 @@ X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration
 
 X_RESULT InputSystem::GetKeystroke(uint32_t user_index, uint32_t flags,
                                    X_INPUT_KEYSTROKE* out_keystroke) {
+  std::lock_guard<std::recursive_mutex> poll_guard(poll_mutex_);
   SCOPE_profile_cpu_f("hid");
 
   bool any_connected = false;

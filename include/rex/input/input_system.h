@@ -12,6 +12,7 @@
 
 #include <memory>
 #include <functional>
+#include <mutex>
 #include <vector>
 
 #include <rex/input/input.h>
@@ -56,6 +57,9 @@ class InputSystem : public system::IInputSystem {
   std::function<bool()> active_callback_ = nullptr;
   std::function<void()> menu_chord_callback_ = nullptr;
   bool menu_chord_down_ = false;
+  // Guest threads poll and rumble concurrently; held through each request. Recursive because the
+  // chord / active callbacks run inside GetState (skate2-recompile-pc input-synchronization).
+  std::recursive_mutex poll_mutex_;
 };
 
 /// Create a default InputSystem with SDL + NOP drivers.
