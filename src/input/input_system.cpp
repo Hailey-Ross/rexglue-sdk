@@ -159,7 +159,7 @@ X_RESULT InputSystem::GetCapabilities(uint32_t user_index, uint32_t flags,
 }
 
 X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
-  std::lock_guard<std::recursive_mutex> poll_guard(poll_mutex_);
+  std::unique_lock<std::recursive_mutex> poll_guard(poll_mutex_);
   SCOPE_profile_cpu_f("hid");
 
   bool any_connected = false;
@@ -209,12 +209,18 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
   const bool menu_chord_down =
       menu_chord_buttons != 0 &&
       (static_cast<uint16_t>(merged.gamepad.buttons) & menu_chord_buttons) == menu_chord_buttons;
-  if (menu_chord_down && !menu_chord_down_ && menu_chord_callback_) {
-    menu_chord_callback_();
-  }
+  const bool menu_chord_pressed = menu_chord_down && !menu_chord_down_;
   menu_chord_down_ = menu_chord_down;
+  auto menu_chord_callback = menu_chord_callback_;
+  auto active_callback = active_callback_;
+  // The app callbacks may wait on the UI thread, which takes this lock in GetUiGamepadState.
+  poll_guard.unlock();
 
-  if (active_callback_ && !active_callback_()) {
+  if (menu_chord_pressed && menu_chord_callback) {
+    menu_chord_callback();
+  }
+
+  if (active_callback && !active_callback()) {
     std::memset(&merged.gamepad, 0, sizeof(merged.gamepad));
   }
 
