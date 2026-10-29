@@ -700,10 +700,10 @@ object_ref<UserModule> KernelState::LoadUserModule(const std::string_view raw_na
       REXSYS_ERROR("Failed to load shared library for module '{}'", recomp->pe_name);
     } else {
       auto register_func = reinterpret_cast<runtime::FunctionDispatcher::RegisterFn>(
-          library_local.GetRawSymbol("ReXModule_Register"));
+          library_local.GetSymbol("ReXModule_Register"));
       using GetImageInfoFn = const rex::PPCImageInfo* (*)();
       auto get_image_info =
-          reinterpret_cast<GetImageInfoFn>(library_local.GetRawSymbol("ReXModule_GetImageInfo"));
+          reinterpret_cast<GetImageInfoFn>(library_local.GetSymbol("ReXModule_GetImageInfo"));
       if (!register_func) {
         REXSYS_ERROR("ReXModule_Register not found in '{}'", recomp->shared_lib_name);
       } else if (!get_image_info) {
