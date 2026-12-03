@@ -15,8 +15,10 @@
 #include <condition_variable>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -260,6 +262,8 @@ D3D12_COMPARISON_FUNC ToCompare(nrhi::CompareFunc func) {
       return D3D12_COMPARISON_FUNC_LESS;
     case nrhi::CompareFunc::kLessEqual:
       return D3D12_COMPARISON_FUNC_LESS_EQUAL;
+    case nrhi::CompareFunc::kEqual:
+      return D3D12_COMPARISON_FUNC_EQUAL;
     case nrhi::CompareFunc::kAlways:
     default:
       return D3D12_COMPARISON_FUNC_ALWAYS;
@@ -302,11 +306,23 @@ class NrTextureViewD3D12 : public nrhi::TextureView {
   // SRV descriptor is copied from here into shader-visible binding slots.
   uint32_t staging_slot = ~0u;
   NrTextureD3D12* texture = nullptr;
+  // Ids of the cached shader-visible bindings whose key holds this view
+  // (render thread only), so destroying the view retires exactly those
+  // bindings instead of sweeping the whole cache. Ids of bindings already
+  // retired through another of their views (or trimmed) go stale; they are
+  // skipped at the flush and compacted away as the list grows.
+  std::vector<uint64_t> binding_ids;
+  size_t binding_ids_compact_at = 16;
 };
 
 class NrBindingLayoutD3D12 : public nrhi::BindingLayout {
  public:
   ID3D12RootSignature* root_signature = nullptr;
+  // Parameter kinds/sizes, kept so SetBindingLayout can give every root
+  // parameter a safe default (see NrCmdD3D12::SetBindingLayout).
+  uint32_t param_count = 0;
+  nrhi::BindingParamKind kinds[nrhi::kMaxBindingParams] = {};
+  uint32_t counts[nrhi::kMaxBindingParams] = {};
 };
 
 class NrShaderD3D12 : public nrhi::Shader {
@@ -319,20 +335,41 @@ class NrPipelineD3D12 : public nrhi::Pipeline {
   ID3D12PipelineState* pso = nullptr;
 };
 
-// A simple slot allocator over a fixed-size descriptor heap with
-// submission-keyed retirement (mirrors the scene renderer's original
-// srv_next/srv_free/retired_srv_slots machinery).
+// A range allocator over a fixed-size descriptor heap with submission-keyed
+// retirement. Freed ranges are coalesced and reused best-fit for any count:
+// binding tables are multi-slot, and a free list that only served single
+// slots let every evicted table leak its range until the bump pointer hit
+// capacity and every later table allocation failed for the session.
 struct SlotAllocator {
   uint32_t capacity = 0;
   uint32_t next = 0;
-  std::vector<uint32_t> free_list;
+  uint32_t free_slots = 0;
+  // Free ranges below `next`: first -> count, and (count, first) for
+  // best-fit lookup. Adjacent ranges are always merged.
+  std::map<uint32_t, uint32_t> free_by_first;
+  std::set<std::pair<uint32_t, uint32_t>> free_by_count;
   // (first_slot, count, submission)
   std::vector<std::pair<std::pair<uint32_t, uint32_t>, uint64_t>> retired;
 
+  uint32_t used() const { return next - free_slots; }
+  uint32_t largest_free() const {
+    const uint32_t tail = capacity - next;
+    return free_by_count.empty() ? tail : std::max(tail, free_by_count.rbegin()->first);
+  }
+
   bool Alloc(uint32_t count, uint32_t* out) {
-    if (count == 1 && !free_list.empty()) {
-      *out = free_list.back();
-      free_list.pop_back();
+    auto fit = free_by_count.lower_bound({count, 0});
+    if (fit != free_by_count.end()) {
+      const uint32_t size = fit->first;
+      const uint32_t first = fit->second;
+      free_by_count.erase(fit);
+      free_by_first.erase(first);
+      if (size > count) {
+        free_by_first.emplace(first + count, size - count);
+        free_by_count.emplace(size - count, first + count);
+      }
+      free_slots -= count;
+      *out = first;
       return true;
     }
     if (next + count <= capacity) {
@@ -342,15 +379,40 @@ struct SlotAllocator {
     }
     return false;
   }
+  void Free(uint32_t first, uint32_t count) {
+    if (count == 0) return;
+    free_slots += count;
+    auto after = free_by_first.lower_bound(first);
+    if (after != free_by_first.end() && first + count == after->first) {
+      count += after->second;
+      free_by_count.erase({after->second, after->first});
+      after = free_by_first.erase(after);
+    }
+    if (after != free_by_first.begin()) {
+      auto before = std::prev(after);
+      if (before->first + before->second == first) {
+        first = before->first;
+        count += before->second;
+        free_by_count.erase({before->second, before->first});
+        free_by_first.erase(before);
+      }
+    }
+    if (first + count == next) {
+      // Give a range touching the bump pointer back to the untouched tail.
+      next = first;
+      free_slots -= count;
+      return;
+    }
+    free_by_first.emplace(first, count);
+    free_by_count.emplace(count, first);
+  }
   void Retire(uint32_t first, uint32_t count, uint64_t submission) {
     retired.emplace_back(std::make_pair(first, count), submission);
   }
   void Drain(uint64_t completed) {
     std::erase_if(retired, [&](const auto& entry) {
       if (entry.second < completed) {
-        for (uint32_t i = 0; i < entry.first.second; ++i) {
-          free_list.push_back(entry.first.first + i);
-        }
+        Free(entry.first.first, entry.first.second);
         return true;
       }
       return false;
@@ -406,6 +468,7 @@ class NrCmdD3D12 : public nrhi::Cmd {
   void ResetFrameState() {
     std::memset(last_table_views_, 0, sizeof(last_table_views_));
     std::memset(last_table_counts_, 0, sizeof(last_table_counts_));
+    failed_table_params_ = 0;
   }
 
   // Frame begin only (never on root-signature changes): each frame gets a
@@ -431,6 +494,12 @@ class NrCmdD3D12 : public nrhi::Cmd {
   NrTextureViewD3D12* last_table_views_[nrhi::kMaxBindingParams]
                                        [nrhi::kMaxTextureTableSize] = {};
   uint32_t last_table_counts_[nrhi::kMaxBindingParams] = {};
+  // Root params whose latest table bind failed (heap exhausted). Draws are
+  // skipped while any is set: the param would otherwise hold the previous
+  // draw's table, or nothing at all right after a root-signature change,
+  // and sampling an unset table faults the GPU (device removal).
+  uint32_t failed_table_params_ = 0;
+  static_assert(nrhi::kMaxBindingParams <= 32);
 };
 
 class NrDeviceD3D12 : public nrhi::Device {
@@ -463,6 +532,7 @@ class NrDeviceD3D12 : public nrhi::Device {
     srv_slots_.capacity = kShaderVisibleViews;
     rtv_slots_.capacity = kRtvSlots;
     dsv_slots_.capacity = kDsvSlots;
+    InitBindingDefaults();
     // Resolve the device's adapter for the periodic VRAM telemetry
     // (process-local usage vs the OS-granted budget, the same numbers the
     // OS shows per process). Optional: the log line is skipped when any
@@ -502,6 +572,7 @@ class NrDeviceD3D12 : public nrhi::Device {
       entry.second->resource->Release();
       delete entry.second;
     }
+    if (default_buffer_) default_buffer_->Release();
     if (staging_heap_) staging_heap_->Release();
     if (srv_heap_) srv_heap_->Release();
     if (rtv_heap_) rtv_heap_->Release();
@@ -509,6 +580,58 @@ class NrDeviceD3D12 : public nrhi::Device {
   }
 
   Backend backend() const override { return Backend::kD3D12; }
+
+  // Safe defaults for root parameters a pass leaves unbound. Setting a root
+  // signature resets every root argument to undefined; NVIDIA in practice
+  // keeps reading the previous binding, AMD reads address 0 -- a pass whose
+  // shader touched an unbound root CBV (e.g. shadow-caster passes leaving b1
+  // unbound) page-faulted at GPU VA 0x1000 and hung the device on AMD GPUs.
+  // Likewise a table entry passed as nullptr used to keep whatever descriptor
+  // the shader-visible slot last held; it now gets a null SRV, which reads 0.
+  void InitBindingDefaults() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (!staging_slots_.Alloc(1, &null_srv_staging_slot_) ||
+          !srv_slots_.Alloc(nrhi::kMaxTextureTableSize, &null_table_slot_)) {
+        null_srv_staging_slot_ = ~0u;
+        null_table_slot_ = ~0u;
+      }
+    }
+    if (null_srv_staging_slot_ != ~0u) {
+      D3D12_SHADER_RESOURCE_VIEW_DESC null_desc{};
+      null_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+      null_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+      null_desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+      null_desc.Texture2D.MipLevels = 1;
+      device_->CreateShaderResourceView(nullptr, &null_desc,
+                                        StagingHandle(null_srv_staging_slot_));
+      for (uint32_t i = 0; i < nrhi::kMaxTextureTableSize; ++i) {
+        device_->CopyDescriptorsSimple(1, SrvCpuHandle(null_table_slot_ + i),
+                                       StagingHandle(null_srv_staging_slot_),
+                                       D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+      }
+    }
+    // 64 KB = the largest constant buffer a shader can address; zero-filled
+    // (committed without CREATE_NOT_ZEROED), read-only for its lifetime.
+    D3D12_RESOURCE_DESC rd{};
+    ui::d3d12::util::FillBufferResourceDesc(rd, kDefaultBufferSize, D3D12_RESOURCE_FLAG_NONE);
+    if (SUCCEEDED(device_->CreateCommittedResource(
+            &ui::d3d12::util::kHeapPropertiesUpload, D3D12_HEAP_FLAG_NONE, &rd,
+            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&default_buffer_)))) {
+      void* mapping = nullptr;
+      const D3D12_RANGE no_read{};
+      if (SUCCEEDED(default_buffer_->Map(0, &no_read, &mapping))) {
+        std::memset(mapping, 0, kDefaultBufferSize);
+        default_buffer_->Unmap(0, nullptr);
+      }
+      default_buffer_va_ = default_buffer_->GetGPUVirtualAddress();
+    } else {
+      REXLOG_ERROR("nrhi-d3d12: default binding buffer creation failed");
+    }
+  }
+  D3D12_GPU_VIRTUAL_ADDRESS default_buffer_va() const { return default_buffer_va_; }
+  bool has_null_table() const { return null_table_slot_ != ~0u; }
+  D3D12_GPU_DESCRIPTOR_HANDLE null_table() const { return SrvGpuHandle(null_table_slot_); }
 
   nrhi::Buffer* CreateBuffer(const nrhi::BufferDesc& desc) override {
     D3D12_RESOURCE_DESC rd{};
@@ -575,11 +698,19 @@ class NrDeviceD3D12 : public nrhi::Device {
       clear.DepthStencil.Depth = desc.clear_depth;
       clear_ptr = &clear;
     }
+    // Render targets and depth buffers must NOT use CREATE_NOT_ZEROED: such a
+    // resource must be initialized with Clear/Discard/Copy before other use
+    // (D3D12 debug layer #1422), and some passes draw/load into fresh targets
+    // before clearing. On AMD GPUs uninitialized DCC/HTILE compression metadata
+    // causes DEVICE_HUNG seconds into gameplay.
+    const bool attachment =
+        (desc.usage & (nrhi::kTextureUsageRenderTarget | nrhi::kTextureUsageDepthStencil)) != 0;
     ID3D12Resource* resource = nullptr;
     if (FAILED(device_->CreateCommittedResource(
             &ui::d3d12::util::kHeapPropertiesDefault,
-            cp_->GetD3D12Provider().GetHeapFlagCreateNotZeroed(), &rd,
-            ToStates(desc.initial_state, guest_output_state_), clear_ptr,
+            attachment ? D3D12_HEAP_FLAG_NONE
+                       : cp_->GetD3D12Provider().GetHeapFlagCreateNotZeroed(),
+            &rd, ToStates(desc.initial_state, guest_output_state_), clear_ptr,
             IID_PPV_ARGS(&resource)))) {
       REXLOG_ERROR("nrhi-d3d12: texture creation failed ({}x{} fmt {})", desc.width,
                    desc.height, uint32_t(desc.format));
@@ -652,30 +783,26 @@ class NrDeviceD3D12 : public nrhi::Device {
     if (view == nullptr) return;
     // Destruction is batched: the view object stays allocated (so its
     // address cannot be reused while stale binding-cache keys still hold it)
-    // and FlushDissolvedViews sweeps the binding cache ONCE per frame for
-    // the whole batch instead of once per destroyed view.
+    // and FlushDissolvedViews retires the batch once per frame.
     dissolved_views_.push_back(static_cast<NrTextureViewD3D12*>(view));
   }
 
   // Render thread, once per frame (and at device destruction): retire every
   // shader-visible binding referencing a view destroyed since the last
-  // flush, then retire the views themselves.
+  // flush, then retire the views themselves. Each view indexes its own
+  // bindings, so the cost follows what was destroyed, not the cache size.
   void FlushDissolvedViews() {
     if (dissolved_views_.empty()) return;
-    std::unordered_set<const NrTextureViewD3D12*> dissolved(dissolved_views_.begin(),
-                                                            dissolved_views_.end());
     std::lock_guard<std::mutex> lock(mutex_);
     const uint64_t submission = cp_->GetCurrentSubmission();
-    std::erase_if(bindings_, [&](auto& entry) {
-      for (uint32_t i = 0; i < entry.first.count; ++i) {
-        if (dissolved.count(entry.first.views[i]) != 0) {
-          srv_slots_.Retire(entry.second.first_slot, entry.second.count, submission);
-          return true;
-        }
-      }
-      return false;
-    });
     for (NrTextureViewD3D12* v : dissolved_views_) {
+      for (uint64_t id : v->binding_ids) {
+        const auto it = bindings_by_id_.find(id);
+        if (it == bindings_by_id_.end()) continue;  // retired through another view or trimmed
+        srv_slots_.Retire(it->second->second.first_slot, it->second->second.count, submission);
+        bindings_.erase(it->second);
+        bindings_by_id_.erase(it);
+      }
       staging_slots_.Retire(v->staging_slot, 1, submission);
       delete v;
     }
@@ -813,6 +940,11 @@ class NrDeviceD3D12 : public nrhi::Device {
     }
     auto* layout = new NrBindingLayoutD3D12();
     layout->root_signature = root_signature;
+    layout->param_count = std::min<uint32_t>(desc.param_count, nrhi::kMaxBindingParams);
+    for (uint32_t i = 0; i < layout->param_count; ++i) {
+      layout->kinds[i] = desc.params[i].kind;
+      layout->counts[i] = desc.params[i].count;
+    }
     return layout;
   }
 
@@ -955,15 +1087,27 @@ class NrDeviceD3D12 : public nrhi::Device {
     const auto drain_t0 = std::chrono::steady_clock::now();
     size_t released = 0;
     size_t backlog = 0;
+    ++frame_index_;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       released = DrainRetired(cp_->GetCompletedSubmission());
       backlog = retired_.size();
+      // Binding tables otherwise live as long as all their views, so tuples
+      // of long-lived views accumulate. Under pressure, evict the ones idle
+      // for a couple of seconds (at most once a second).
+      if (srv_slots_.used() > srv_slots_.capacity / 4 * 3 &&
+          frame_index_ - last_binding_trim_frame_ >= kBindingTrimIntervalFrames) {
+        last_binding_trim_frame_ = frame_index_;
+        const size_t trimmed = frame_index_ > kBindingIdleFrames
+                                   ? TrimBindingsLocked(frame_index_ - kBindingIdleFrames)
+                                   : 0;
+        REXLOG_INFO("nrhi-d3d12: view heap {}/{} used, trimmed {} idle bindings ({} left)",
+                    srv_slots_.used(), srv_slots_.capacity, trimmed, bindings_.size());
+      }
     }
     // Periodic VRAM budget line (mirrors the Vulkan backend's): local =
     // dedicated VRAM this process holds, the number that ratchets when a
     // cache retains superseded content across map changes.
-    ++frame_index_;
     if (adapter3_ != nullptr && (frame_index_ % 600) == 0) {
       DXGI_QUERY_VIDEO_MEMORY_INFO local{};
       DXGI_QUERY_VIDEO_MEMORY_INFO nonlocal{};
@@ -973,9 +1117,10 @@ class NrDeviceD3D12 : public nrhi::Device {
               0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &nonlocal))) {
         REXLOG_INFO(
             "nrhi-d3d12 mem: local use={}MB budget={}MB | nonlocal use={}MB "
-            "budget={}MB | retired={}",
+            "budget={}MB | retired={} | views={}/{} bindings={}",
             local.CurrentUsage >> 20, local.Budget >> 20,
-            nonlocal.CurrentUsage >> 20, nonlocal.Budget >> 20, backlog);
+            nonlocal.CurrentUsage >> 20, nonlocal.Budget >> 20, backlog,
+            srv_slots_.used(), srv_slots_.capacity, bindings_.size());
       }
     }
     // Frame-maintenance attribution (this work runs outside the app's
@@ -1087,17 +1232,52 @@ class NrDeviceD3D12 : public nrhi::Device {
       {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!srv_slots_.Alloc(count, &first_slot)) {
-          REXLOG_ERROR("nrhi-d3d12: shader-visible view heap exhausted");
+          // Retire everything this frame has not bound; the slots come back
+          // once the GPU passes the current submission. This request still
+          // fails (the caller skips the draw rather than leave a stale or
+          // unset table bound).
+          const size_t trimmed = TrimBindingsLocked(frame_index_);
+          ++binding_failures_;
+          const auto now = std::chrono::steady_clock::now();
+          if (now - last_binding_failure_log_ >= std::chrono::seconds(1)) {
+            last_binding_failure_log_ = now;
+            REXLOG_ERROR(
+                "nrhi-d3d12: shader-visible view heap exhausted ({} failures; "
+                "used={}/{} largest_free={} bindings={} trimmed={})",
+                binding_failures_, srv_slots_.used(), srv_slots_.capacity,
+                srv_slots_.largest_free(), bindings_.size(), trimmed);
+          }
           return false;
         }
       }
       for (uint32_t i = 0; i < count; ++i) {
-        if (views[i] == nullptr) continue;
-        device_->CopyDescriptorsSimple(1, SrvCpuHandle(first_slot + i),
-                                       StagingHandle(views[i]->staging_slot),
+        const uint32_t source =
+            views[i] != nullptr ? views[i]->staging_slot : null_srv_staging_slot_;
+        if (source == ~0u) continue;
+        device_->CopyDescriptorsSimple(1, SrvCpuHandle(first_slot + i), StagingHandle(source),
                                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
       }
-      it = bindings_.emplace(key, Binding{first_slot, count}).first;
+      const uint64_t id = next_binding_id_++;
+      it = bindings_.emplace(key, Binding{first_slot, count, frame_index_, id}).first;
+      bindings_by_id_.emplace(id, it);
+      for (uint32_t i = 0; i < count; ++i) {
+        NrTextureViewD3D12* v = views[i];
+        bool repeat = v == nullptr;
+        for (uint32_t j = 0; j < i && !repeat; ++j) {
+          repeat = views[j] == v;
+        }
+        if (repeat) continue;
+        v->binding_ids.push_back(id);
+        if (v->binding_ids.size() >= v->binding_ids_compact_at) {
+          // Long-lived views pick up ids of bindings retired through other
+          // views or trimmed; drop those so the list tracks the live bindings.
+          std::erase_if(v->binding_ids,
+                        [&](uint64_t binding_id) { return !bindings_by_id_.contains(binding_id); });
+          v->binding_ids_compact_at = std::max<size_t>(16, v->binding_ids.size() * 2);
+        }
+      }
+    } else {
+      it->second.last_used_frame = frame_index_;
     }
     *gpu_out = SrvGpuHandle(it->second.first_slot);
     return true;
@@ -1112,6 +1292,8 @@ class NrDeviceD3D12 : public nrhi::Device {
   static constexpr uint32_t kShaderVisibleViews = 32768;
   static constexpr uint32_t kRtvSlots = 64;
   static constexpr uint32_t kDsvSlots = 8;
+  static constexpr uint64_t kBindingIdleFrames = 120;
+  static constexpr uint64_t kBindingTrimIntervalFrames = 60;
 
   struct RetiredObject {
     ID3D12Resource* resource;
@@ -1132,7 +1314,25 @@ class NrDeviceD3D12 : public nrhi::Device {
   struct Binding {
     uint32_t first_slot;
     uint32_t count;
+    uint64_t last_used_frame;
+    uint64_t id;
   };
+
+  // Retires every cached binding last bound before `before_frame`. Safe for
+  // any binding not bound in the frame being recorded: per-param tuple
+  // latches reset at frame begin, and the slots are only reused after the
+  // current submission completes. Callers hold mutex_.
+  size_t TrimBindingsLocked(uint64_t before_frame) {
+    const uint64_t submission = cp_->GetCurrentSubmission();
+    return std::erase_if(bindings_, [&](auto& entry) {
+      if (entry.second.last_used_frame < before_frame) {
+        srv_slots_.Retire(entry.second.first_slot, entry.second.count, submission);
+        bindings_by_id_.erase(entry.second.id);
+        return true;
+      }
+      return false;
+    });
+  }
 
   // Hands GPU-completed retirements to the release thread. Committed
   // resource Release calls are kernel-priced (~150 us each measured); a
@@ -1217,12 +1417,23 @@ class NrDeviceD3D12 : public nrhi::Device {
   std::condition_variable release_cv_;
   std::vector<RetiredObject> release_queue_;
   bool release_exit_ = false;
+  static constexpr uint64_t kDefaultBufferSize = 65536;
+  ID3D12Resource* default_buffer_ = nullptr;
+  D3D12_GPU_VIRTUAL_ADDRESS default_buffer_va_ = 0;
+  uint32_t null_srv_staging_slot_ = ~0u;
+  uint32_t null_table_slot_ = ~0u;
   SlotAllocator staging_slots_;
   SlotAllocator srv_slots_;
   SlotAllocator rtv_slots_;
   SlotAllocator dsv_slots_;
   std::vector<RetiredObject> retired_;
   std::map<BindingKey, Binding> bindings_;
+  // Live bindings by id (NrTextureViewD3D12::binding_ids).
+  std::unordered_map<uint64_t, std::map<BindingKey, Binding>::iterator> bindings_by_id_;
+  uint64_t next_binding_id_ = 1;
+  uint64_t binding_failures_ = 0;
+  std::chrono::steady_clock::time_point last_binding_failure_log_{};
+  uint64_t last_binding_trim_frame_ = 0;
   // Views destroyed since the last FlushDissolvedViews (render thread only).
   // The objects stay allocated until the flush so stale binding-cache keys
   // can never collide with a newly created view at the same address.
@@ -1236,8 +1447,30 @@ void NrCmdD3D12::SetBindingLayout(nrhi::BindingLayout* layout) {
   DeferredCommandList& list = device->cp()->GetDeferredCommandList();
   list.SetDescriptorHeaps(device->srv_heap(), nullptr);
   list.D3DSetGraphicsRootSignature(l->root_signature);
-  // Root-signature semantics: all bindings reset.
+  // Root-signature semantics: all bindings reset to undefined, which AMD reads
+  // as address 0 (see NrDeviceD3D12::InitBindingDefaults). Give every root
+  // parameter a safe default; the pass overrides what it actually uses.
   ResetFrameState();
+  static const uint32_t kZeros[64] = {};
+  const D3D12_GPU_VIRTUAL_ADDRESS zero_va = device->default_buffer_va();
+  for (uint32_t i = 0; i < l->param_count; ++i) {
+    switch (l->kinds[i]) {
+      case nrhi::BindingParamKind::kConstants:
+        list.D3DSetGraphicsRoot32BitConstants(i, std::min<uint32_t>(l->counts[i], 64), kZeros, 0);
+        break;
+      case nrhi::BindingParamKind::kConstantBuffer:
+        if (zero_va != 0) list.D3DSetGraphicsRootConstantBufferView(i, zero_va);
+        break;
+      case nrhi::BindingParamKind::kBufferSrv:
+        if (zero_va != 0) list.D3DSetGraphicsRootShaderResourceView(i, zero_va);
+        break;
+      case nrhi::BindingParamKind::kTextureTable:
+        if (device->has_null_table() && l->counts[i] <= nrhi::kMaxTextureTableSize) {
+          list.D3DSetGraphicsRootDescriptorTable(i, device->null_table());
+        }
+        break;
+    }
+  }
 }
 
 void NrCmdD3D12::SetPipeline(nrhi::Pipeline* pipeline) {
@@ -1273,6 +1506,11 @@ void NrCmdD3D12::BindTextureTable(uint32_t param, NrTextureViewD3D12* const* vie
     device->cp()->GetDeferredCommandList().D3DSetGraphicsRootDescriptorTable(param, handle);
     std::memcpy(last_table_views_[param], views, count * sizeof(views[0]));
     last_table_counts_[param] = count;
+    failed_table_params_ &= ~(1u << param);
+  } else {
+    // Unlatch so the next bind of any tuple on this param retries.
+    last_table_counts_[param] = 0;
+    failed_table_params_ |= 1u << param;
   }
 }
 
@@ -1371,10 +1609,12 @@ void NrCmdD3D12::SetPrimitiveTopology(nrhi::PrimitiveTopology topology) {
 }
 
 void NrCmdD3D12::Draw(uint32_t vertex_count, uint32_t start_vertex) {
+  if (failed_table_params_ != 0) return;
   device->cp()->GetDeferredCommandList().D3DDrawInstanced(vertex_count, 1, start_vertex, 0);
 }
 
 void NrCmdD3D12::DrawIndexed(uint32_t index_count, uint32_t start_index, int32_t base_vertex) {
+  if (failed_table_params_ != 0) return;
   device->cp()->GetDeferredCommandList().D3DDrawIndexedInstanced(index_count, 1, start_index,
                                                                  base_vertex, 0);
 }

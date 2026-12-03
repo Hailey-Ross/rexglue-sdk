@@ -13,6 +13,7 @@ static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only")
 
 #include <signal.h>
 
+#include <algorithm>
 #include <atomic>
 #include <array>
 #include <cerrno>
@@ -393,9 +394,14 @@ class PosixConditionBase {
       if (timeout == std::chrono::milliseconds::max()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
       } else {
-        auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - now);
-        auto sleep_time = std::min(remaining, std::chrono::milliseconds(1));
-        std::this_thread::sleep_for(sleep_time);
+        // Sleep for the actual remaining time. Truncating it to whole
+        // milliseconds made it 0 for any wait shorter than 2 ms, so the 1 ms
+        // poll slices of alertable waits spun for their entire length and the
+        // waiting thread (the audio worker, guest threads in alertable
+        // multi-object waits) used a full CPU core while idle.
+        const std::chrono::steady_clock::duration remaining = end_time - now;
+        std::this_thread::sleep_for(
+            std::min<std::chrono::steady_clock::duration>(remaining, std::chrono::milliseconds(1)));
       }
     }
   }
@@ -801,16 +807,25 @@ class PosixCondition<Thread> : public PosixConditionBase {
 
   void set_priority(int new_priority) {
     WaitStarted();
+    const int min_prio = sched_get_priority_min(SCHED_FIFO);
+    const int max_prio = sched_get_priority_max(SCHED_FIFO);
+    if (min_prio >= 0 && max_prio >= min_prio) {
+      new_priority = std::clamp(new_priority, min_prio, max_prio);
+    }
     sched_param param{};
     param.sched_priority = new_priority;
     int result = pthread_setschedparam(thread_, SCHED_FIFO, &param);
     if (result != 0) {
       switch (result) {
-        case EPERM:
-          REXSYS_WARN("set_priority: permission denied");
+        case EPERM: {
+          static std::atomic<bool> logged_eperm{false};
+          if (!logged_eperm.exchange(true, std::memory_order_relaxed)) {
+            REXSYS_WARN("set_priority: permission denied (further messages suppressed)");
+          }
           break;
+        }
         case EINVAL:
-          assert_always();
+          REXSYS_WARN("set_priority: invalid priority {} for SCHED_FIFO", new_priority);
           break;
         default:
           REXSYS_WARN("set_priority: pthread_setschedparam failed ({})", result);
@@ -1372,12 +1387,17 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
   {
     std::unique_lock<std::mutex> lock(thread->handle_.state_mutex_);
     thread->handle_.state_ = create_suspended ? State::kSuspended : State::kRunning;
+    // Publish suspend_count_ in the same critical section as state_ so a
+    // Resume() arriving immediately after WaitStarted() cannot observe
+    // suspend_count_ == 0 and no-op before this thread waits.
+    if (create_suspended) {
+      thread->handle_.suspend_count_ = 1;
+    }
     thread->handle_.state_signal_.notify_all();
   }
 
   if (create_suspended) {
     std::unique_lock<std::mutex> lock(thread->handle_.state_mutex_);
-    thread->handle_.suspend_count_ = 1;
     thread->handle_.state_signal_.wait(lock,
                                        [thread] { return thread->handle_.suspend_count_ == 0; });
   }
